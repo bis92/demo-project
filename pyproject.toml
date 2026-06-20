@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+# 이번 테스트 범위: 핵심 분석 엔진만 커버리지 측정 (UI/IO 계층 제외)
+source = ["analyzer"]
+
+[tool.coverage.report]
+show_missing = true
