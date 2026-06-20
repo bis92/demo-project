@@ -1,4 +1,45 @@
-.venv/
+# ===== Python =====
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ===== 가상환경 =====
+.venv/
+venv/
+env/
+ENV/
+
+# ===== 환경 변수 / 시크릿 =====
+.env
+.env.*
+!.env.example
 .streamlit/secrets.toml
+
+# ===== 테스트 / 캐시 =====
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== IDE / 에디터 =====
+.idea/
+.vscode/
+*.swp
+*~
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+
+# ===== 데이터 / 출력물 (필요 시 주석 해제) =====
+# *.csv
+# *.xlsx
+output/
+*.log
