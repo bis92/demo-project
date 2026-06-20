@@ -14,8 +14,11 @@ import plotly.express as px
 import streamlit as st
 
 import analyzer as az
+import db
 
 st.set_page_config(page_title="소비 분석 · 자산증식 코치", page_icon="💰", layout="wide")
+
+db.init_db()  # spending.db 테이블 보장 (최초 실행 시 자동 생성)
 
 TYPE_COLOR = {
     "essential": "#4C78A8",      # 필수 - 파랑
@@ -43,19 +46,14 @@ use_sample = st.sidebar.checkbox("샘플 데이터로 둘러보기", value=not u
 st.sidebar.markdown("---")
 st.sidebar.subheader("🎯 지출 가이드")
 monthly_income = st.sidebar.number_input(
-    "월 실수령 소득 (원)", min_value=0, value=3_000_000, step=100_000, format="%d",
-    help="가이드 비율은 이 월 소득 대비로 비교합니다. 0이면 가이드 비교를 건너뜁니다.",
+    "월 실수령 소득 (원)", min_value=0, value=db.get_monthly_income(), step=100_000,
+    format="%d",
+    help="가이드 비율은 이 월 소득 대비로 비교합니다. 0이면 가이드 비교를 건너뜁니다. "
+         "입력값은 자동 저장되어 다음 실행 때 그대로 불러옵니다.",
 )
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("📈 투자 가정")
-annual_return = st.sidebar.slider("연 기대수익률 (%)", 1, 15, 7) / 100
-horizon = st.sidebar.slider("투자 기간 (년)", 1, 30, 10)
-save_rate = st.sidebar.slider(
-    "투자 재원 중 투자 비율 (%)", 0, 100, 50,
-    help="투자 재원(소득 입력 시 월 저축액, 미입력 시 절약가능액) 중 실제 투자로 돌릴 비율",
-) / 100
-cfg = az.AnalysisConfig(annual_return=annual_return, horizon_years=horizon, save_rate=save_rate)
+# 값이 바뀌었을 때만 DB에 반영 (매 rerun마다 불필요한 쓰기 방지)
+if monthly_income != db.get_monthly_income():
+    db.set_monthly_income(monthly_income)
 
 st.sidebar.markdown("---")
 base_month = st.sidebar.text_input(
@@ -97,24 +95,75 @@ def _base_year(bm: str) -> int:
         return 2026
 
 
-df = None
+file_df = None         # 업로드 파일 / 샘플에서 읽은 데이터
 err = None
 excel_info = None      # 엑셀 처리 결과 {months_used, months_skipped}
 excel_income = None    # 자산시트 추정 월소득
 if uploaded is not None:
     try:
         if uploaded.name.lower().endswith(".xlsx"):
-            df, excel_income, excel_info = load_excel(uploaded.getvalue(), _base_year(base_month))
+            file_df, excel_income, excel_info = load_excel(uploaded.getvalue(), _base_year(base_month))
         else:
-            df = load_csv(uploaded.getvalue(), base_month)
+            file_df = load_csv(uploaded.getvalue(), base_month)
     except Exception as e:  # noqa: BLE001 - 사용자에게 그대로 보여줌
         err = str(e)
 elif use_sample:
     try:
         with open("sample_data.csv", "rb") as f:
-            df = load_csv(f.read(), base_month)
+            file_df = load_csv(f.read(), base_month)
     except FileNotFoundError:
         err = "sample_data.csv 가 없습니다. 터미널에서 `python generate_sample.py` 를 먼저 실행하세요."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 데이터 관리 (SQLite): 누적 저장 · 업로드 이력 · 삭제
+# ─────────────────────────────────────────────────────────────────────────────
+st.sidebar.markdown("---")
+st.sidebar.subheader("💾 데이터 관리")
+
+# (1) 업로드한 파일을 DB에 누적 저장
+if uploaded is not None and file_df is not None:
+    if st.sidebar.button("📥 이 업로드를 DB에 저장", use_container_width=True):
+        try:
+            uid = db.save_dataframe(file_df, uploaded.name)
+            st.sidebar.success(f"저장 완료 — #{uid} · {len(file_df)}건")
+        except Exception as e:  # noqa: BLE001
+            st.sidebar.error(f"저장 실패: {e}")
+
+# (2) 저장된 업로드 목록 → 여러 개 선택 시 누적 분석
+ups = db.list_uploads()
+selected_ids: list[int] = []
+if ups.empty:
+    st.sidebar.caption("저장된 데이터가 없습니다. 파일을 올린 뒤 위 버튼으로 저장하세요.")
+else:
+    label_to_id = {
+        f"#{int(r['id'])} · {r['source_name']} · "
+        f"{r['period_start']}~{r['period_end']} ({int(r['n_rows'])}건)": int(r["id"])
+        for _, r in ups.iterrows()
+    }
+    chosen = st.sidebar.multiselect(
+        "저장된 데이터로 분석 (여러 개 = 누적)",
+        list(label_to_id.keys()),
+        help="선택하면 업로드 파일 대신 저장된 거래내역을 합쳐서 분석합니다.",
+    )
+    selected_ids = [label_to_id[c] for c in chosen]
+
+    with st.sidebar.expander("🗑️ 저장 데이터 삭제"):
+        if selected_ids and st.button(f"선택한 {len(selected_ids)}건 삭제"):
+            for uid in selected_ids:
+                db.delete_upload(uid)
+            st.rerun()
+        if st.button("전체 비우기"):
+            db.clear_all_transactions()
+            st.rerun()
+
+# (3) 분석 대상 확정 — 저장 데이터를 골랐으면 그것을 우선(누적), 아니면 업로드/샘플
+using_db = bool(selected_ids)
+if using_db:
+    df = db.load_transactions(selected_ids)
+    excel_info = excel_income = None  # DB 데이터엔 엑셀 부가정보가 없음
+else:
+    df = file_df
 
 st.title("소비 지출 분석 & 자산증식 코치")
 
@@ -122,16 +171,22 @@ if err:
     st.error(err)
     st.stop()
 
-if df is None:
-    st.info("👈 왼쪽에서 CSV를 업로드하거나 '샘플 데이터로 둘러보기'를 체크하세요.")
+if df is None or df.empty:
+    st.info(
+        "👈 왼쪽에서 CSV를 업로드하거나 '샘플 데이터로 둘러보기'를 체크하세요. "
+        "또는 '💾 데이터 관리'에서 저장된 데이터를 선택할 수 있습니다."
+    )
     st.stop()
+
+if using_db:
+    st.success(f"💾 저장된 데이터 {len(selected_ids)}개 묶음 · 총 {len(df)}건을 누적 분석 중입니다.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. 핵심 요약
 # ─────────────────────────────────────────────────────────────────────────────
 m = az.summary_metrics(df)
-proj = az.investment_projection(df, cfg, monthly_income)
+proj = az.savings_projection(df, monthly_income)
 health = az.spending_health_score(df)
 
 st.caption(
@@ -204,46 +259,25 @@ st.markdown("---")
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. 자산증식 관점 핵심 메시지 (가장 위에 강조)
 # ─────────────────────────────────────────────────────────────────────────────
-st.subheader("🚀 자산증식 관점 분석")
+st.subheader("🚀 투자·저축 가능액")
 
 if proj["base_mode"] == "savings":
-    base_label = "월 저축액 (소득−지출)"
+    base_label = "월 투자·저축 가능액 (소득−지출)"
     st.caption(
-        f"투자 재원 = 월 저축액(소득 {won(proj['monthly_income'])} − 월평균지출 "
+        f"가능액 = 월 저축액(소득 {won(proj['monthly_income'])} − 월평균지출 "
         f"{won(proj['monthly_spend'])}). 소득을 0으로 두면 '절약가능액' 기준으로 바뀝니다."
     )
 else:
-    base_label = "월 절약가능액(추정)"
-    st.caption("투자 재원 = 지출 중 절약가능액 추정치. 사이드바에 '월 소득'을 넣으면 저축액 기준으로 계산됩니다.")
+    base_label = "월 투자·저축 가능액 (절약가능액 추정)"
+    st.caption("가능액 = 지출 중 절약가능액 추정치. 사이드바에 '월 소득'을 넣으면 저축액 기준으로 계산됩니다.")
 
 ic1, ic2, ic3 = st.columns(3)
-ic1.metric(base_label, won(proj["base"]))
-ic2.metric(f"월 투자액 ({save_rate*100:.0f}%)", won(proj["monthly_invest"]))
-ic3.metric(
-    f"{horizon}년 후 예상 자산",
-    won(proj["future_value"]),
-    delta=f"수익 {won(proj['gain'])}",
-)
+ic1.metric(base_label, won(proj["base"]), delta=f"연 {won(proj['yearly'])}")
+ic2.metric("월 평균 지출", won(proj["monthly_spend"]))
+ic3.metric("월 절약가능액(추정)", won(proj["savable_monthly"]))
 
-for line in az.insights(df, cfg, monthly_income):
+for line in az.insights(df, monthly_income):
     st.markdown(f"- {line}")
-
-# 투자 성장 곡선
-years = list(range(0, horizon + 1))
-fv_curve = [az.future_value(proj["monthly_invest"], annual_return, y) for y in years]
-principal_curve = [proj["monthly_invest"] * y * 12 for y in years]
-growth = pd.DataFrame(
-    {"연차": years * 2,
-     "금액": fv_curve + principal_curve,
-     "구분": ["투자 시 (복리)"] * len(years) + ["그냥 모으기 (원금)"] * len(years)}
-)
-fig_growth = px.area(
-    growth, x="연차", y="금액", color="구분",
-    title=f"절약분을 연 {annual_return*100:.0f}%로 투자했을 때의 자산 성장",
-    color_discrete_map={"투자 시 (복리)": "#54A24B", "그냥 모으기 (원금)": "#BAB0AC"},
-)
-fig_growth.update_layout(yaxis_title="원", hovermode="x unified", height=380)
-st.plotly_chart(fig_growth, use_container_width=True)
 
 st.markdown("---")
 
@@ -251,10 +285,10 @@ st.markdown("---")
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. 개선 제안 — 투자 가능액 극대화 (소모성 ↓ / 성장형 ↑)
 # ─────────────────────────────────────────────────────────────────────────────
-st.subheader("💡 개선 제안 · 투자 가능액 극대화")
+st.subheader("💡 개선 제안 · 투자·저축 가능액 극대화")
 st.caption(
-    "🎯 지향점: 즉흥적 **소모성** 지출을 줄여 그 돈을 **투자·성장형 소비(교육·자기계발)**로 옮깁니다. "
-    "**가치소비(가족·데이트·친구·여행)**는 삶에 중요하므로 지킵니다."
+    "🎯 지향점: 즉흥적 **소모성** 지출을 줄여 그만큼 **투자·저축 가능액을 키우고**, 일부는 "
+    "**성장형 소비(교육·자기계발)**로 옮깁니다. **가치소비(가족·데이트·친구·여행)**는 지킵니다."
 )
 
 GROWTH_COLOR = {
@@ -279,17 +313,17 @@ gcol4.metric("🏠 필수·생활(월)", won(gmap["neutral"]["monthly"]),
 
 # 절감 목표 슬라이더 → 즉시 재계산 (소모성만 대상, 가치소비 제외)
 cut_rate = st.slider("소모성 지출 절감 목표 (%)", 0, 100, 30,
-                     help="즉흥적 소모성 지출 중 줄여서 투자로 돌릴 비율 (가치소비는 제외)") / 100
-plan = az.improvement_plan(df, cfg, monthly_income, cut_rate)
+                     help="즉흥적 소모성 지출 중 줄여서 투자·저축으로 돌릴 비율 (가치소비는 제외)") / 100
+plan = az.improvement_plan(df, monthly_income, cut_rate)
 
 rc1, rc2, rc3 = st.columns(3)
 rc1.metric("월 절감액", won(plan["cut_monthly"]), delta=f"연 {won(plan['cut_yearly'])}")
-rc2.metric("월 투자액 변화", won(plan["new_invest"]),
-           delta=f"+{won(plan['new_invest']-plan['cur_invest'])}")
-rc3.metric(f"{horizon}년 후 추가 자산", f"+{won(plan['fv_gain'])}",
-           delta="소모성 절감→투자 효과")
+rc2.metric("개선 후 월 투자·저축 가능액", won(plan["new_base"]),
+           delta=f"+{won(plan['new_base']-plan['cur_base'])}")
+rc3.metric("개선 후 연 투자·저축 가능액", won(plan["new_yearly"]),
+           delta="소모성 절감 반영")
 
-# 좌: 성장형/가치/소모/필수 비중  /  우: 개선 전후 미래자산
+# 좌: 성장형/가치/소모/필수 비중  /  우: 개선 전후 월 투자·저축 가능액
 ga, gb_col = st.columns(2)
 with ga:
     fig_gb = px.bar(
@@ -304,10 +338,10 @@ with ga:
 with gb_col:
     ba = pd.DataFrame({
         "구분": ["현재", f"개선({cut_rate*100:.0f}% 절감)"],
-        "미래자산": [plan["fv_now"], plan["fv_new"]],
+        "월 투자·저축 가능액": [plan["cur_base"], plan["new_base"]],
     })
-    fig_ba = px.bar(ba, x="구분", y="미래자산", text_auto=".3s", color="구분",
-                    title=f"{horizon}년 후 예상 자산: 개선 전후",
+    fig_ba = px.bar(ba, x="구분", y="월 투자·저축 가능액", text_auto=".3s", color="구분",
+                    title="월 투자·저축 가능액: 개선 전후",
                     color_discrete_map={"현재": "#BAB0AC", f"개선({cut_rate*100:.0f}% 절감)": "#54A24B"})
     fig_ba.update_layout(height=320, showlegend=False, xaxis_title="", yaxis_title="원")
     st.plotly_chart(fig_ba, use_container_width=True)

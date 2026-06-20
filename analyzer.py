@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -174,15 +173,6 @@ VALUE_PRIORITY = ["가족", "데이트", "친구", "여행", "문화", "문화/�
 
 def growth_type(category: str) -> str:
     return GROWTH_TYPE.get(category, "neutral")
-
-
-@dataclass
-class AnalysisConfig:
-    """투자 시뮬레이션 파라미터."""
-
-    annual_return: float = 0.07   # 연 기대수익률 (기본 7%)
-    horizon_years: int = 10       # 투자 기간 (년)
-    save_rate: float = 0.5        # 절약가능액 중 실제 투자로 돌릴 비율
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -670,11 +660,11 @@ def wasteful_targets(df: pd.DataFrame, n: int = 6) -> dict:
 
 
 def improvement_plan(
-    df: pd.DataFrame, cfg: AnalysisConfig, monthly_income: float | None, cut_rate: float
+    df: pd.DataFrame, monthly_income: float | None, cut_rate: float
 ) -> dict:
-    """소모성 지출의 cut_rate 만큼을 줄여 투자로 돌렸을 때의 효과를 계산한다.
+    """소모성 지출의 cut_rate 만큼을 줄였을 때 늘어나는 투자·저축 가능액을 계산한다.
 
-    투자 가능액 극대화가 목표: '현재 투자재원 + 절감액' 을 새 월투자액으로 본다.
+    목표는 투자·저축 가능액의 최대화: '현재 가능액 + 절감액' 을 새 가능액으로 본다.
     """
     gb = growth_breakdown(df)
     row = {r["gtype"]: r for r in gb.to_dict("records")}
@@ -683,15 +673,12 @@ def improvement_plan(
     value_m = row["value"]["monthly"]
 
     cut = wasteful_m * cut_rate                       # 매월 절감액(소모성만 대상)
-    base_proj = investment_projection(df, cfg, monthly_income)
-    cur_invest = base_proj["monthly_invest"]          # 현재 월 투자액
-    new_invest = cur_invest + cut                     # 절감분을 모두 투자에 추가
-
-    fv_cut = future_value(cut, cfg.annual_return, cfg.horizon_years)        # 절감분만의 미래가치
-    fv_new = future_value(new_invest, cfg.annual_return, cfg.horizon_years)  # 합산 미래가치
-    fv_now = base_proj["future_value"]
+    base_proj = savings_projection(df, monthly_income)
+    cur_base = base_proj["base"]                      # 현재 월 투자·저축 가능액
+    new_base = cur_base + cut                         # 절감분을 모두 더한 가능액
 
     return {
+        "base_mode": base_proj["base_mode"],
         "wasteful_monthly": wasteful_m,
         "growth_monthly": growth_m,
         "value_monthly": value_m,
@@ -701,14 +688,9 @@ def improvement_plan(
         "cut_rate": cut_rate,
         "cut_monthly": cut,
         "cut_yearly": cut * 12,
-        "cur_invest": cur_invest,
-        "new_invest": new_invest,
-        "fv_now": fv_now,
-        "fv_new": fv_new,
-        "fv_cut": fv_cut,
-        "fv_gain": fv_new - fv_now,    # 절감→투자로 늘어나는 미래자산
-        "horizon_years": cfg.horizon_years,
-        "annual_return": cfg.annual_return,
+        "cur_base": cur_base,          # 현재 월 투자·저축 가능액
+        "new_base": new_base,          # 절감 후 월 투자·저축 가능액
+        "new_yearly": new_base * 12,   # 절감 후 연 환산
     }
 
 
@@ -718,8 +700,8 @@ def improvement_insights(df: pd.DataFrame, plan: dict) -> list[str]:
 
     # 0) 제품의 지향점 (북극성)
     out.append(
-        "🎯 **지향점**: 즉흥적 소모성 지출을 줄여 그 돈을 **투자와 성장형 소비"
-        "(교육·자기계발)**로 옮기는 것이 목표입니다. 가치소비(여행·데이트 등)는 지킵니다."
+        "🎯 **지향점**: 즉흥적 소모성 지출을 줄여 그만큼 **투자·저축 가능액을 키우는 것**이 "
+        "목표입니다. 성장형 소비(교육·자기계발)로 옮기고, 가치소비(여행·데이트 등)는 지킵니다."
     )
 
     # 1) 소모성 규모 + 절감 효과 (핵심)
@@ -727,8 +709,9 @@ def improvement_insights(df: pd.DataFrame, plan: dict) -> list[str]:
         f"💸 소모성(즉흥·습관) 지출이 월 **{plan['wasteful_monthly']:,.0f}원**"
         f"(전체의 {plan['wasteful_share']*100:.0f}%)입니다. "
         f"이 중 {plan['cut_rate']*100:.0f}%(월 **{plan['cut_monthly']:,.0f}원**, "
-        f"연 {plan['cut_yearly']:,.0f}원)만 줄여 투자하면 "
-        f"{plan['horizon_years']}년 후 자산이 **+{plan['fv_gain']:,.0f}원** 늘어납니다."
+        f"연 {plan['cut_yearly']:,.0f}원)만 줄이면 월 투자·저축 가능액이 "
+        f"**{plan['cur_base']:,.0f}원 → {plan['new_base']:,.0f}원**"
+        f"(연 {plan['new_yearly']:,.0f}원)으로 늘어납니다."
     )
 
     # 2) 절감 1순위 후보
@@ -795,23 +778,16 @@ def savable_monthly(df: pd.DataFrame) -> float:
     return savable_total / months
 
 
-def future_value(monthly_invest: float, annual_return: float, years: int) -> float:
-    """매월 일정액 적립식 투자의 미래가치 (월복리)."""
-    r = annual_return / 12.0
-    n = years * 12
-    if r == 0:
-        return monthly_invest * n
-    return monthly_invest * (((1 + r) ** n - 1) / r)
-
-
-def investment_projection(
-    df: pd.DataFrame, cfg: AnalysisConfig, monthly_income: float | None = None
+def savings_projection(
+    df: pd.DataFrame, monthly_income: float | None = None
 ) -> dict:
-    """투자 재원을 적립 투자했을 때의 미래가치 시뮬레이션.
+    """매월 투자·저축으로 돌릴 수 있는 가능액(투자·저축 여력)을 산출한다.
 
-    monthly_income 이 주어지면 투자 재원을 **월 저축액(소득−월평균지출)** 으로 잡고,
-    없으면(0/None) 기존처럼 **절약가능액 추정치** 를 재원으로 쓴다.
-    cfg.save_rate 는 그 재원 중 실제 투자로 돌릴 비율.
+    제품의 역할은 '절약을 통해 투자금과 저축금액을 최적화·최대화'하는 데까지다.
+    미래가치 시뮬레이션 없이, 지금 매월 확보 가능한 금액을 보여준다.
+
+    monthly_income 이 주어지면 가능액을 **월 저축액(소득−월평균지출)** 으로 잡고,
+    없으면(0/None) **절약가능액 추정치** 를 사용한다.
     """
     metrics = summary_metrics(df)
     monthly_spend = metrics["monthly_avg"]
@@ -823,21 +799,13 @@ def investment_projection(
         base = savable_monthly(df)
         base_mode = "savable"
 
-    monthly_invest = base * cfg.save_rate
-    fv = future_value(monthly_invest, cfg.annual_return, cfg.horizon_years)
-    principal = monthly_invest * cfg.horizon_years * 12
     return {
         "base_mode": base_mode,          # 'savings'(소득기반) / 'savable'(절약가능액)
-        "base": base,                    # 투자 재원(월)
+        "base": base,                    # 월 투자·저축 가능액
+        "yearly": base * 12,             # 연 환산
         "savable_monthly": savable_monthly(df),
         "monthly_spend": monthly_spend,  # 월 평균 지출
         "monthly_income": monthly_income or 0.0,
-        "monthly_invest": monthly_invest,
-        "horizon_years": cfg.horizon_years,
-        "annual_return": cfg.annual_return,
-        "principal": principal,        # 원금 합계
-        "future_value": fv,            # 미래가치
-        "gain": fv - principal,        # 투자수익
     }
 
 
@@ -887,13 +855,13 @@ def spending_health_score(df: pd.DataFrame) -> dict:
 
 
 def insights(
-    df: pd.DataFrame, cfg: AnalysisConfig, monthly_income: float | None = None
+    df: pd.DataFrame, monthly_income: float | None = None
 ) -> list[str]:
-    """자연어 인사이트 목록 (투자/자산증식 관점)."""
+    """자연어 인사이트 목록 (절약·투자/저축 여력 관점)."""
     out: list[str] = []
     cat = by_category(df)
     metrics = summary_metrics(df)
-    proj = investment_projection(df, cfg, monthly_income)
+    proj = savings_projection(df, monthly_income)
     health = spending_health_score(df)
 
     # 1) 최대 지출 카테고리
@@ -921,27 +889,23 @@ def insights(
             "작지만 반복되는 지출이라 투자 전환 효과가 큽니다."
         )
 
-    # 4) 투자 환산 (핵심 메시지) — 소득 입력 여부에 따라 재원 표현이 달라짐
+    # 4) 투자·저축 가능액 (핵심 메시지) — 소득 입력 여부에 따라 표현이 달라짐
     if proj["base_mode"] == "savings":
-        src = (
-            f"월 저축액(소득 {proj['monthly_income']:,.0f}원 − 지출 "
-            f"{proj['monthly_spend']:,.0f}원 = **{proj['base']:,.0f}원**)"
-        )
         if proj["base"] <= 0:
             out.append(
-                "🚨 월 지출이 소득과 같거나 많아 저축액이 없습니다. "
-                "먼저 지출을 줄여 투자 재원을 만들어야 합니다."
+                "🚨 월 지출이 소득과 같거나 많아 저축 여력이 없습니다. "
+                "먼저 지출을 줄여 투자·저축 가능액을 만들어야 합니다."
             )
-            src = None
+        else:
+            out.append(
+                f"월 저축액(소득 {proj['monthly_income']:,.0f}원 − 지출 "
+                f"{proj['monthly_spend']:,.0f}원 = **{proj['base']:,.0f}원**, "
+                f"연 {proj['yearly']:,.0f}원)이 투자·저축으로 돌릴 수 있는 가능액입니다."
+            )
     else:
-        src = f"절약가능액 **{proj['base']:,.0f}원**"
-
-    if src is not None:
         out.append(
-            f"{src}의 {cfg.save_rate*100:.0f}%(월 **{proj['monthly_invest']:,.0f}원**)를 "
-            f"연 {cfg.annual_return*100:.0f}% 수익률로 {cfg.horizon_years}년 투자하면 "
-            f"**{proj['future_value']:,.0f}원**(원금 {proj['principal']:,.0f}원 + 수익 "
-            f"{proj['gain']:,.0f}원)이 됩니다."
+            f"지출 구조상 월 **{proj['base']:,.0f}원**(연 {proj['yearly']:,.0f}원)을 "
+            "절약해 투자·저축으로 돌릴 수 있습니다. 소모성 지출을 줄이면 이 금액이 더 커집니다."
         )
 
     # 5) 건전성 코멘트
