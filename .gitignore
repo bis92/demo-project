@@ -43,3 +43,7 @@ Thumbs.db
 # *.xlsx
 output/
 *.log
+
+# ===== 로컬 SQLite DB (개인 소비 데이터 — 커밋 금지) =====
+*.db
+spending.db
