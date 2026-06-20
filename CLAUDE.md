@@ -20,18 +20,35 @@ python3 -m venv .venv
 # 샘플 데이터(6개월치) 생성 — sample_data.csv 산출
 ./.venv/bin/python generate_sample.py
 
-# 앱 실행
-./.venv/bin/streamlit run app.py
+# 앱 실행 (compile 점검 → 기동 → 준비확인까지 한 방)
+bash scripts/run_app.sh            # 또는: ./.venv/bin/streamlit run app.py
 ```
 
-테스트 프레임워크는 없다. `analyzer.py`와 `db.py`는 Streamlit에 의존하지 않으므로
-표준 라이브러리만으로 단독 검증한다(임시 DB를 쓰려면 `db.DB_PATH`를 교체):
+### 개발 도우미 스크립트 (`scripts/`)
+
+코드를 만지기 전·후에 일회용 `python -c`/`python - <<PY` 를 새로 짜지 말고 아래를 쓴다:
 
 ```bash
-./.venv/bin/python -c "import pandas as pd, analyzer as az; \
-  df = az.validate_and_clean(pd.read_csv('sample_data.csv'), base_month='2026-06'); \
-  print(az.summary_metrics(df))"
+# 임의의 가계부 파일이 스키마/카테고리 매핑에 어떻게 잡히는지 진단 (CSV·Excel)
+./.venv/bin/python scripts/inspect_data.py <파일경로> [--base-month YYYY-MM] [--base-year 2026]
+
+# Streamlit 없이 분석 파이프라인 전체를 헤드리스로 점검 (FutureWarning=에러)
+./.venv/bin/python scripts/smoke.py
+
+# 실행 중인 앱 정리만:  STOP=1 bash scripts/run_app.sh
 ```
+
+`inspect_data.py` 는 새 CSV/Excel 형식을 처리하거나 "파일을 인식 못 한다"를 디버깅할 때
+가장 먼저 돌린다 — 미매핑 카테고리(`CATEGORY_TYPE`/`GUIDE_BUCKET`/`GROWTH_TYPE`)를 짚어준다.
+
+테스트는 `pytest` 로 돌린다(`PreToolUse` TDD 가드 훅이 신규 모듈 작성 시 테스트 선존재를 강제):
+
+```bash
+./.venv/bin/python -m pytest          # 단위 테스트
+./.venv/bin/python scripts/smoke.py   # 파이프라인 스모크
+```
+
+`analyzer.py`·`db.py` 는 Streamlit에 의존하지 않아 단독 검증 가능하다(임시 DB는 `db.DB_PATH` 교체).
 
 ## 문서
 
